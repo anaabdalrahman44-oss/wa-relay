@@ -364,8 +364,58 @@ async function sendText(text) {
 }
 
 // ---------- http ----------
+const QR_PAGE_KEY = crypto.createHash('sha256').update(String(TOKEN) + ':qrpage').digest('hex').slice(0, 16);
+
+function qrPageHtml() {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link WhatsApp</title>
+<style>
+html,body{margin:0;height:100%;background:#fff;color:#000;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100%;padding:18px;box-sizing:border-box}
+img{display:block;width:100%;max-width:min(86vh,760px);height:auto;background:#fff;image-rendering:pixelated}
+#s{margin-top:16px;font-size:22px;font-weight:600;text-align:center;line-height:1.35}
+.ok{color:#0a7d33}
+</style></head><body>
+<div class="wrap">
+  <img id="q" alt="WhatsApp linking code" src="/qr.png?k=${QR_PAGE_KEY}">
+  <div id="s">Open WhatsApp on your phone, then Linked devices, then Link a device, and scan this.</div>
+</div>
+<script>
+var K = "${QR_PAGE_KEY}";
+var linked = false;
+var q = document.getElementById("q");
+var s = document.getElementById("s");
+function flip() {
+  linked = true;
+  s.textContent = "Linked. You can close this page.";
+  s.className = "ok";
+  q.style.display = "none";
+}
+function refreshQr() {
+  if (linked) return;
+  q.src = "/qr.png?k=" + K + "&t=" + Date.now();
+}
+function poll() {
+  if (linked) return;
+  fetch("/h/" + K + "?t=" + Date.now(), { cache: "no-store" })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (j.paired || j.wa === "connected") flip();
+    })
+    .catch(function () {});
+}
+setInterval(refreshQr, 6000);
+setInterval(poll, 2500);
+poll();
+</script>
+</body></html>`;
+}
+
 function tokenOk(req, url) {
   if (DRY_RUN && !TOKEN) return true;
+  if (url.searchParams.get('k') === QR_PAGE_KEY) return true;
   const given = url.searchParams.get('token') || req.headers['x-token'] || '';
   const a = crypto.createHash('sha256').update(String(given)).digest();
   const b = crypto.createHash('sha256').update(String(TOKEN)).digest();
@@ -398,6 +448,18 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   if (req.method === 'OPTIONS') return json(res, 204, {});
+  if (p === '/q/' + QR_PAGE_KEY) {
+    const html = Buffer.from(qrPageHtml(), 'utf8');
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': html.length,
+      'cache-control': 'no-store',
+    });
+    return res.end(html);
+  }
+  if (p === '/h/' + QR_PAGE_KEY) {
+    return json(res, 200, { wa: wa.status, paired: Boolean(wa.me) });
+  }
   if (p === '/health') {
     return json(res, 200, {
       ok: wa.status === 'connected' || DRY_RUN,
