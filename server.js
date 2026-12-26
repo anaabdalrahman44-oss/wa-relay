@@ -1,0 +1,384 @@
+'use strict';
+const http = require('node:http');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { useEncryptedAuthState } = require('./state');
+const { kvEnabled, kvGet, kvSet, fileStore, kvStore } = require('./store');
+
+const PORT = parseInt(process.env.PORT || '8080', 10);
+const DATA_DIR = process.env.DATA_DIR || '/data';
+const TOKEN = process.env.TOKEN || '';
+const SESSION_KEY = process.env.SESSION_KEY || '';
+const ALLOWED = (process.env.ALLOWED || '')
+  .split(',').map((s) => s.replace(/[^0-9]/g, '')).filter(Boolean);
+const PAIR_PHONE = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
+const DRY_RUN = process.env.DRY_RUN === '1';
+const LOG_LEVEL = process.env.LOG_LEVEL || 'warn';
+const START = Date.now();
+
+if (!DRY_RUN && !TOKEN) { console.error('FATAL: TOKEN is not set'); process.exit(1); }
+if (!DRY_RUN && ALLOWED.length === 0) { console.error('FATAL: ALLOWED is not set'); process.exit(1); }
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// ---------- inbox (append-only, survives restarts) ----------
+const INBOX_FILE = path.join(DATA_DIR, 'inbox.jsonl');
+const inbox = [];
+let nextId = 1;
+let waiters = [];
+
+let inboxTimer = null;
+function flushInboxRemote() {
+  if (!kvEnabled()) return;
+  if (inboxTimer) return;
+  inboxTimer = setTimeout(() => {
+    inboxTimer = null;
+    kvSet('inbox', Buffer.from(JSON.stringify(inbox.slice(-2000)), 'utf8'))
+      .catch((e) => console.error('[inbox] kv save failed:', e.message));
+  }, 500);
+}
+
+async function loadInbox() {
+  if (kvEnabled()) {
+    try {
+      const buf = await kvGet('inbox');
+      if (buf) {
+        for (const o of JSON.parse(buf.toString('utf8'))) { inbox.push(o); nextId = Math.max(nextId, o.id + 1); }
+        if (inbox.length > 2000) inbox.splice(0, inbox.length - 2000);
+        return;
+      }
+    } catch (e) { console.error('[inbox] kv load failed:', e.message); }
+  }
+  if (!fs.existsSync(INBOX_FILE)) return;
+  for (const line of fs.readFileSync(INBOX_FILE, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try { const o = JSON.parse(line); inbox.push(o); nextId = Math.max(nextId, o.id + 1); } catch { /* skip bad line */ }
+  }
+  if (inbox.length > 2000) inbox.splice(0, inbox.length - 2000);
+}
+
+function pushInbox(rec) {
+  rec.id = nextId++;
+  inbox.push(rec);
+  if (kvEnabled()) flushInboxRemote();
+  else {
+    try { fs.appendFileSync(INBOX_FILE, JSON.stringify(rec) + '\n'); }
+    catch (e) { console.error('[inbox] write failed:', e.message); }
+  }
+  const w = waiters; waiters = [];
+  for (const fn of w) fn();
+  return rec;
+}
+
+// ---------- whatsapp ----------
+let sock = null;
+let wa = { status: 'starting', me: null, lastError: null, lastConnectedAt: null, reconnects: 0 };
+let pairState = { code: null, requestedAt: null, method: null, qrAt: null };
+let lastQr = null;
+let seen = new Set();
+let stopped = false;
+let currentAuth = null;
+let stateWarning = null;
+
+function candidatesOf(key) {
+  const out = new Set();
+  const push = (v) => {
+    if (typeof v !== 'string') return;
+    const user = v.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+    if (user) out.add(user);
+  };
+  push(key.remoteJid); push(key.remoteJidAlt); push(key.senderPn); push(key.participantPn); push(key.senderLid);
+  return out;
+}
+
+function extractBody(m) {
+  let msg = m;
+  for (let i = 0; i < 5 && msg; i++) {
+    if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
+    else if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
+    else if (msg.viewOnceMessageV2) msg = msg.viewOnceMessageV2.message;
+    else if (msg.viewOnceMessageV2Extension) msg = msg.viewOnceMessageV2Extension.message;
+    else if (msg.documentWithCaptionMessage) msg = msg.documentWithCaptionMessage.message;
+    else break;
+  }
+  if (!msg) return { kind: 'unknown', text: '' };
+  if (msg.conversation) return { kind: 'text', text: msg.conversation };
+  if (msg.extendedTextMessage) return { kind: 'text', text: msg.extendedTextMessage.text || '' };
+  if (msg.imageMessage) return { kind: 'image', text: msg.imageMessage.caption || '' };
+  if (msg.videoMessage) return { kind: 'video', text: msg.videoMessage.caption || '' };
+  if (msg.documentMessage) return { kind: 'document', text: msg.documentMessage.caption || '' };
+  if (msg.audioMessage) return { kind: 'voice', text: '' };
+  if (msg.stickerMessage) return { kind: 'sticker', text: '' };
+  if (msg.locationMessage || msg.liveLocationMessage) return { kind: 'location', text: '' };
+  if (msg.contactMessage || msg.contactsArrayMessage) return { kind: 'contact', text: '' };
+  return { kind: Object.keys(msg)[0] || 'unknown', text: '' };
+}
+
+function handleMessages(messages, type) {
+  if (type !== 'notify') return;
+  for (const m of messages) {
+    try {
+      const key = m.key || {};
+      if (!key.remoteJid || key.fromMe) continue;
+      if (key.remoteJid.endsWith('@g.us')) continue;      // groups: never
+      if (key.remoteJid === 'status@broadcast') continue;
+      if (key.remoteJid.endsWith('@broadcast')) continue;
+      if (key.id && seen.has(key.id)) continue;
+      if (key.id) { seen.add(key.id); if (seen.size > 5000) seen = new Set([...seen].slice(-2000)); }
+
+      const cands = candidatesOf(key);
+      const allowed = ALLOWED.some((a) => cands.has(a));
+      if (!allowed) continue;
+
+      const body = extractBody(m.message);
+      pushInbox({
+        from: (key.senderPn || key.remoteJid || '').split('@')[0],
+        ts: new Date(Number(m.messageTimestamp || Date.now() / 1000) * 1000).toISOString(),
+        kind: body.kind,
+        text: body.text,
+        wa_id: key.id || null,
+      });
+    } catch (e) {
+      console.error('[wa] message handling failed:', e.message);
+    }
+  }
+}
+
+async function connect() {
+  if (stopped) return;
+  const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
+  const pino = require('pino');
+  const auth = await useEncryptedAuthState(DATA_DIR, SESSION_KEY, kvEnabled() ? kvStore('state') : undefined);
+  currentAuth = auth;
+  stateWarning = auth.warning || stateWarning;
+
+  let version = [2, 3000, 0];
+  try { version = (await fetchLatestBaileysVersion()).version; } catch { /* keep default */ }
+
+  sock = makeWASocket({
+    version,
+    auth: { creds: auth.state.creds, keys: auth.state.keys },
+    logger: pino({ level: LOG_LEVEL }),
+    printQRInTerminal: false,
+    browser: Browsers.ubuntu('Chrome'),
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    connectTimeoutMs: 60000,
+    keepAliveIntervalMs: 20000,
+  });
+
+  sock.ev.on('creds.update', auth.saveCreds);
+
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u;
+    if (qr) {
+      lastQr = qr;
+      pairState = { ...pairState, method: 'qr', qrAt: new Date().toISOString() };
+      wa.status = 'pairing_qr';
+    }
+    if (connection === 'connecting') wa.status = auth.isRegistered() ? 'connecting' : 'pairing';
+    if (connection === 'open') {
+      wa.status = 'connected';
+      wa.lastConnectedAt = new Date().toISOString();
+      wa.me = sock.user ? sock.user.id : null;
+      pairState = { code: null, requestedAt: null, method: null, qrAt: null };
+      console.log('[wa] connected as', wa.me);
+    }
+    if (connection === 'close') {
+      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+        ? lastDisconnect.error.output.statusCode : null;
+      wa.lastError = { code, at: new Date().toISOString() };
+      const loggedOut = code === (DisconnectReason && DisconnectReason.loggedOut);
+      if (loggedOut) {
+        wa.status = 'logged_out';
+        console.error('[wa] logged out — the phone removed this device; clearing the session and restarting to pair again');
+        stopped = true;
+        try { fs.rmSync(path.join(DATA_DIR, 'state.bin'), { force: true }); } catch { /* ignore */ }
+        setTimeout(() => process.exit(0), 1500);
+        return;
+      }
+      wa.status = 'reconnecting';
+      wa.reconnects += 1;
+      const backoff = Math.min(60000, 2000 * Math.pow(1.6, Math.min(wa.reconnects, 8)));
+      console.log('[wa] connection closed, retrying in', Math.round(backoff / 1000), 's');
+      setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect failed', e.message)); }, backoff);
+    }
+  });
+
+  sock.ev.on('messages.upsert', ({ messages, type }) => handleMessages(messages, type));
+
+  // pairing code instead of QR, when a phone number is configured
+  if (PAIR_PHONE && !auth.isRegistered()) {
+    try {
+      const code = await sock.requestPairingCode(PAIR_PHONE);
+      pairState = { code, requestedAt: new Date().toISOString(), method: 'code', qrAt: null };
+      wa.status = 'pairing_code';
+      console.log('[wa] pairing code requested (shown to the user, expires in a few minutes)');
+    } catch (e) {
+      console.error('[wa] could not request pairing code:', e.message);
+    }
+  }
+}
+
+async function sendText(text) {
+  if (DRY_RUN) return 'dry-' + crypto.randomBytes(4).toString('hex');
+  if (!sock || wa.status !== 'connected') throw Object.assign(new Error('not connected'), { code: 503 });
+  if (!ALLOWED.length) throw Object.assign(new Error('no allowed number'), { code: 503 });
+  const jid = ALLOWED[0] + '@s.whatsapp.net';
+  const res = await sock.sendMessage(jid, { text });
+  return res && res.key ? res.key.id : null;
+}
+
+// ---------- http ----------
+function tokenOk(req, url) {
+  if (DRY_RUN && !TOKEN) return true;
+  const given = url.searchParams.get('token') || req.headers['x-token'] || '';
+  const a = crypto.createHash('sha256').update(String(given)).digest();
+  const b = crypto.createHash('sha256').update(String(TOKEN)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function json(res, code, obj) {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    'access-control-allow-headers': 'content-type,x-token',
+    'access-control-allow-methods': 'GET,POST,OPTIONS',
+  });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => { b += c; if (b.length > 200000) req.destroy(); });
+    req.on('end', () => resolve(b));
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+
+  if (req.method === 'OPTIONS') return json(res, 204, {});
+  if (p === '/health') {
+    return json(res, 200, {
+      ok: wa.status === 'connected' || DRY_RUN,
+      wa: wa.status,
+      uptime_s: Math.round((Date.now() - START) / 1000),
+      paired: Boolean(wa.me),
+    });
+  }
+  if (!tokenOk(req, url)) return json(res, 401, { error: 'bad token' });
+
+  try {
+    if (p === '/status') {
+      return json(res, 200, {
+        wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
+        inbox_cursor: nextId - 1,
+        pending: inbox.length,
+        uptime_s: Math.round((Date.now() - START) / 1000),
+      });
+    }
+
+    if (p === '/inbox') {
+      const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
+      const limit = Math.min(50, parseInt(url.searchParams.get('limit') || '20', 10) || 20);
+      const waitS = Math.min(30, Math.max(0, parseInt(url.searchParams.get('wait') || '0', 10) || 0));
+      const collect = () => {
+        const items = inbox.filter((m) => m.id > since).slice(-limit);
+        return { cursor: nextId - 1, count: items.length, messages: items };
+      };
+      let out = collect();
+      if (out.count === 0 && waitS > 0) {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, waitS * 1000);
+          waiters.push(() => { clearTimeout(t); resolve(); });
+        });
+        out = collect();
+      }
+      return json(res, 200, out);
+    }
+
+    if (p === '/qr.png' || p === '/qr') {
+      if (!lastQr) return json(res, 404, { error: 'no qr yet', wa: wa.status });
+      const QRCode = require('qrcode');
+      const buf = await QRCode.toBuffer(lastQr, { type: 'png', width: 512, margin: 2 });
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': buf.length, 'cache-control': 'no-store' });
+      return res.end(buf);
+    }
+
+    if (p === '/pair') {
+      if (req.method === 'POST' && PAIR_PHONE && sock && !(wa.me)) {
+        try {
+          const code = await sock.requestPairingCode(PAIR_PHONE);
+          pairState = { code, requestedAt: new Date().toISOString(), method: 'code', qrAt: null };
+        } catch (e) { return json(res, 500, { error: e.message }); }
+      }
+      return json(res, 200, { ...pairState, wa: wa.status, qr_available: Boolean(lastQr) });
+    }
+
+    if (p === '/send') {
+      let text = null;
+      if (req.method === 'POST') {
+        const raw = await readBody(req);
+        if (raw) { try { text = JSON.parse(raw).text; } catch { text = raw; } }
+      }
+      if (text == null) {
+        const b64 = url.searchParams.get('b64');
+        if (b64) {
+          const norm = b64.replace(/-/g, '+').replace(/_/g, '/');
+          text = Buffer.from(norm, 'base64').toString('utf8');
+        } else {
+          text = url.searchParams.get('text');
+        }
+      }
+      if (!text || !String(text).trim()) return json(res, 400, { error: 'no text' });
+      const id = await sendText(String(text));
+      return json(res, 200, { ok: true, id, sent_at: new Date().toISOString() });
+    }
+
+    if (p === '/_test/upsert' && DRY_RUN) {
+      const raw = await readBody(req);
+      const body = raw ? JSON.parse(raw) : {};
+      const before = nextId - 1;
+      handleMessages(body.messages || [], body.type || 'notify');
+      const added = inbox.filter((m) => m.id > before);
+      return json(res, 200, { added: added.length, messages: added });
+    }
+
+    if (p === '/_test/inject' && DRY_RUN) {
+      const raw = await readBody(req);
+      const body = raw ? JSON.parse(raw) : {};
+      const rec = pushInbox({ from: ALLOWED[0] || 'test', ts: new Date().toISOString(), kind: body.kind || 'text', text: body.text || '', wa_id: 'test-' + nextId });
+      return json(res, 200, rec);
+    }
+
+    return json(res, 404, { error: 'not found' });
+  } catch (e) {
+    return json(res, e.code === 503 ? 503 : 500, { error: e.message });
+  }
+});
+
+loadInbox().then(() => {
+  server.listen(PORT, '0.0.0.0', () => console.log('[http] listening on', PORT));
+});
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    stopped = true;
+    try { if (currentAuth) currentAuth.flush(); } catch { /* ignore */ }
+    console.log('[app] shutting down');
+    process.exit(0);
+  });
+}
+
+if (!DRY_RUN) {
+  connect().catch((e) => { console.error('[wa] initial connect failed:', e.message); wa.status = 'error'; });
+} else {
+  wa.status = 'dry_run';
+  console.log('[app] DRY_RUN: no WhatsApp connection');
+}
