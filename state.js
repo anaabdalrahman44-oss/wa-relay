@@ -59,13 +59,14 @@ async function useEncryptedAuthState(dir, secret, storage) {
   let timer = null;
   let writing = false;
 
-  function flush() {
+  function flush(force) {
     if (writing) return;
     writing = true;
     try {
       const raw = Buffer.from(JSON.stringify({ creds, keys }, BufferJSON.replacer), 'utf8');
       const out = key ? encrypt(raw, key) : raw;
-      Promise.resolve(store_.write(out))
+      const w = (force && typeof store_.flushNow === 'function') ? store_.flushNow(out) : store_.write(out);
+      Promise.resolve(w)
         .catch((e) => console.error('[state] save failed:', e.message))
         .finally(() => { writing = false; });
     } catch (e) {
@@ -110,7 +111,7 @@ async function useEncryptedAuthState(dir, secret, storage) {
 
   return {
     state: store,
-    saveCreds: async () => { flush(); },
+    saveCreds: async () => { flush(true); },
     flush,
     reset: () => { for (const k of Object.keys(keys)) delete keys[k]; flush(); },
     warning,
