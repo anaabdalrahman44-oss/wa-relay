@@ -55,6 +55,10 @@ function gateMatch(text) {
   });
 }
 const PAIR_PHONE = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
+const EVOLUTION_URL = (process.env.EVOLUTION_URL || '').replace(/\/+$/, '');
+const EVOLUTION_KEY = process.env.EVOLUTION_KEY || '';
+const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || 'boda';
+const EVOLUTION_OWNS = process.env.EVOLUTION_OWNS !== '0';
 const DRY_RUN = process.env.DRY_RUN === '1';
 let TYPING_MIN_MS = parseInt(process.env.TYPING_MIN_MS || '2000', 10);
 let TYPING_MAX_MS = parseInt(process.env.TYPING_MAX_MS || '6000', 10);
@@ -66,8 +70,88 @@ if (!DRY_RUN && !TOKEN) { console.error('FATAL: TOKEN is not set'); process.exit
 if (!DRY_RUN && ALLOWED.length === 0) { console.error('FATAL: ALLOWED is not set'); process.exit(1); }
 // ---------- inbox (append-only, survives restarts) ----------
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.jsonl');
+const OUTBOX_FILE = path.join(DATA_DIR, 'outbox.jsonl');
 const inbox = [];
 let nextId = 1;
+let outbox = [];
+let outboxNextId = 1;
+const seenIds = new Set();
+const seenOrder = [];
+let connState = { state: 'unknown', at: null, reason: null };
+let alerts = [];
+
+function loadOutbox() {
+  try {
+    if (!fs.existsSync(OUTBOX_FILE)) return;
+    for (const line of fs.readFileSync(OUTBOX_FILE, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const o = JSON.parse(line); outbox.push(o); outboxNextId = Math.max(outboxNextId, (o.id || 0) + 1); } catch { /* skip */ }
+    }
+  } catch (e) { console.error('[outbox] load failed:', e.message); }
+}
+
+function saveOutbox() {
+  try { fs.writeFileSync(OUTBOX_FILE, outbox.map((o) => JSON.stringify(o)).join('\n') + '\n'); }
+  catch (e) { console.error('[outbox] save failed:', e.message); }
+}
+
+function outboxNew(to, text) {
+  const row = { id: outboxNextId++, to, text: String(text), status: 'pending', created_at: new Date().toISOString() };
+  outbox.push(row);
+  if (outbox.length > 500) outbox = outbox.slice(-500);
+  saveOutbox();
+  return row;
+}
+
+function outboxMark(row, patch) { Object.assign(row, patch); saveOutbox(); return row; }
+
+function seenBefore(id) {
+  if (!id) return false;
+  if (seenIds.has(id)) return true;
+  seenIds.add(id);
+  seenOrder.push(id);
+  if (seenOrder.length > 2000) { const old = seenOrder.shift(); seenIds.delete(old); }
+  return false;
+}
+
+function pushAlert(kind, detail) {
+  const a = { kind, detail, at: new Date().toISOString() };
+  alerts.push(a);
+  if (alerts.length > 20) alerts.shift();
+  console.error('[alert]', kind, JSON.stringify(detail));
+  return a;
+}
+
+async function evolutionCall(pathPart, body) {
+  if (!EVOLUTION_URL || !EVOLUTION_KEY) throw new Error('evolution not configured');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const r = await fetch(EVOLUTION_URL + pathPart, {
+      method: 'POST',
+      headers: { apikey: EVOLUTION_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify(body || {}),
+      signal: ctrl.signal,
+    });
+    const raw = await r.text();
+    let j = null;
+    try { j = JSON.parse(raw); } catch { /* not json */ }
+    if (!r.ok) throw new Error('evolution ' + r.status + ' ' + raw.slice(0, 180));
+    return j;
+  } finally { clearTimeout(timer); }
+}
+
+async function evolutionSend(to, text) {
+  const j = await evolutionCall('/message/sendText/' + EVOLUTION_INSTANCE, { number: String(to), text: String(text) });
+  return j && j.key && j.key.id ? j.key.id : (j && j.id ? j.id : null);
+}
+
+async function evolutionPresence(to, delayMs) {
+  if (!EVOLUTION_URL || !EVOLUTION_KEY) return;
+  try {
+    await evolutionCall('/chat/sendPresence/' + EVOLUTION_INSTANCE, { number: String(to), presence: 'composing', delay: Math.max(0, delayMs) });
+  } catch (e) { console.error('[presence] failed:', e.message); }
+}
 let waiters = [];
 
 let inboxTimer = null;
@@ -257,6 +341,7 @@ function buildConnectionHandler(ctx) {
 }
 
 async function connect() {
+  if (EVOLUTION_OWNS) { wa.status = 'disabled'; return; }
   if (stopped || connecting) return;
   connecting = true;
   if (sock) {
@@ -482,6 +567,9 @@ const server = http.createServer(async (req, res) => {
         wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
         keywords: KEYWORDS, gate: GATE, dropped, events: recentEvents,
+        conn: connState, alerts, evolution_owns: EVOLUTION_OWNS,
+        outbox_pending: outbox.filter((o) => o.status === 'pending').length,
+        outbox_last: outbox.slice(-1)[0] || null,
         inbox_cursor: nextId - 1,
         pending: inbox.length,
         uptime_s: Math.round((Date.now() - START) / 1000),
@@ -512,10 +600,18 @@ const server = http.createServer(async (req, res) => {
       let body = {};
       try { body = JSON.parse(raw || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
       const ev = String(body.event || '');
+      if (/connection\.update/i.test(ev)) {
+        const d0 = body.data || {};
+        const st = d0.state || (d0.instance && d0.instance.state) || 'unknown';
+        connState = { state: st, at: new Date().toISOString(), reason: d0.statusReason != null ? String(d0.statusReason) : null };
+        if (st !== 'open') pushAlert('connection_' + st, { instance: body.instance || EVOLUTION_INSTANCE, reason: connState.reason });
+        return json(res, 200, { ok: true, conn: connState });
+      }
       if (!/messages\.upsert/i.test(ev)) return json(res, 200, { ok: true, ignored: ev || 'no-event' });
       const d = body.data || {};
       const key = d.key || {};
       if (key.fromMe) return json(res, 200, { ok: true, ignored: 'fromMe' });
+      if (seenBefore(key.id)) return json(res, 200, { ok: true, dropped: 'duplicate', wa_id: key.id });
       const jid = String(key.remoteJid || '');
       if (!jid.endsWith('@s.whatsapp.net')) return json(res, 200, { ok: true, ignored: 'not-a-direct-chat' });
       const from = jid.split('@')[0].split(':')[0];
@@ -533,6 +629,11 @@ const server = http.createServer(async (req, res) => {
       const ts = d.messageTimestamp ? new Date(Number(d.messageTimestamp) * 1000).toISOString() : new Date().toISOString();
       const rec = pushInbox({ from, ts, kind: 'text', text, wa_id: key.id || ('evo-' + nextId), source: 'evolution' });
       return json(res, 200, { ok: true, id: rec.id, from, text });
+    }
+
+    if (p === '/outbox') {
+      const limit = Math.min(200, parseInt(url.searchParams.get('limit') || '50', 10) || 50);
+      return json(res, 200, { count: outbox.length, rows: outbox.slice(-limit) });
     }
 
     if (p === '/qr.png' || p === '/qr') {
@@ -574,8 +675,29 @@ const server = http.createServer(async (req, res) => {
       if (!to) to = url.searchParams.get('to');
       if (!text || !String(text).trim()) return json(res, 400, { error: 'no text' });
       if (!to) return json(res, 400, { error: 'to is required', allowed: ALLOWED });
-      const id = await sendText(String(text), to);
-      return json(res, 200, { ok: true, id, to: to ? String(to).replace(/[^0-9]/g, '') : (ALLOWED[0] || null), sent_at: new Date().toISOString() });
+      const target = String(to).replace(/[^0-9]/g, '');
+      if (ALLOWED.length && ALLOWED.indexOf(target) === -1) {
+        return json(res, 403, { error: 'target not in ALLOWED', allowed: ALLOWED });
+      }
+      const row = outboxNew(target, String(text));
+      const waitMs = typingDelay(String(text));
+      try {
+        if (!EVOLUTION_OWNS) {
+          const id = await sendText(String(text), target);
+          outboxMark(row, { status: 'sent', sent_at: new Date().toISOString(), wa_message_id: id, transport: 'baileys' });
+          return json(res, 200, { ok: true, id, outbox_id: row.id, to: target, sent_at: row.sent_at });
+        }
+        await evolutionPresence(target, waitMs);
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+        const evoId = await evolutionSend(target, String(text));
+        outboxMark(row, { status: 'sent', sent_at: new Date().toISOString(), wa_message_id: evoId, transport: 'evolution' });
+        return json(res, 200, { ok: true, id: evoId, outbox_id: row.id, to: target, sent_at: row.sent_at });
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        outboxMark(row, { status: 'failed', error: msg, failed_at: new Date().toISOString() });
+        pushAlert('send_failed', { to: target, error: msg, outbox_id: row.id });
+        return json(res, 502, { ok: false, error: msg, outbox_id: row.id, to: target });
+      }
     }
 
     if (p === '/config' && req.method === 'POST') {
@@ -628,6 +750,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
+  loadOutbox();
   loadInbox().then(() => {
     server.listen(PORT, '0.0.0.0', () => console.log('[http] listening on', PORT));
   });
@@ -643,7 +766,10 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 }
 
 if (require.main === module) {
-  if (!DRY_RUN) {
+  if (EVOLUTION_OWNS) {
+    wa.status = 'disabled';
+    console.log('[wa] Evolution owns the number; this process opens no WhatsApp socket');
+  } else if (!DRY_RUN) {
     connect().catch((e) => { console.error('[wa] initial connect failed:', e.message); wa.status = 'error'; });
   } else {
     wa.status = 'dry_run';
