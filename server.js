@@ -127,6 +127,21 @@ let lastQr = null;
 let seen = new Set();
 let stopped = false;
 let currentAuth = null;
+let connecting = false;
+const recentEvents = [];
+function note(event, extra) {
+  recentEvents.push(Object.assign({ ts: new Date().toISOString(), event }, extra || {}));
+  if (recentEvents.length > 10) recentEvents.shift();
+}
+
+process.on('uncaughtException', (e) => {
+  console.error('[fatal-guard] uncaughtException:', e && e.stack ? String(e.stack).split('\n')[0] : e);
+  note('uncaughtException', { message: String((e && e.message) || e) });
+});
+process.on('unhandledRejection', (e) => {
+  console.error('[fatal-guard] unhandledRejection:', (e && e.message) ? e.message : e);
+  note('unhandledRejection', { message: String((e && e.message) || e) });
+});
 let stateWarning = null;
 
 function candidatesOf(key) {
@@ -196,7 +211,8 @@ function handleMessages(messages, type) {
 }
 
 async function connect() {
-  if (stopped) return;
+  if (stopped || connecting) return;
+  connecting = true;
   const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
   const pino = require('pino');
   const auth = await useEncryptedAuthState(
@@ -222,10 +238,15 @@ async function connect() {
     keepAliveIntervalMs: 20000,
   });
 
-  sock.ev.on('creds.update', auth.saveCreds);
+  sock.ev.on('creds.update', () => { Promise.resolve(auth.saveCreds()).catch(() => {}); });
 
   sock.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u;
+    const sc = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+      ? lastDisconnect.error.output.statusCode : null;
+    const msg = lastDisconnect && lastDisconnect.error ? lastDisconnect.error.message : null;
+    note('connection.update', { connection: connection || null, code: sc, reason: msg || null });
+    if (sc || msg) console.log('[wa] disconnect code=' + sc + ' reason=' + msg);
     if (qr) {
       lastQr = qr;
       pairState = { ...pairState, method: 'qr', qrAt: new Date().toISOString() };
@@ -240,27 +261,40 @@ async function connect() {
       console.log('[wa] connected as', wa.me);
     }
     if (connection === 'close') {
-      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
-        ? lastDisconnect.error.output.statusCode : null;
-      wa.lastError = { code, at: new Date().toISOString() };
-      const loggedOut = code === (DisconnectReason && DisconnectReason.loggedOut);
-      if (loggedOut) {
+      wa.lastError = { code: sc, at: new Date().toISOString(), reason: msg };
+      const R = DisconnectReason || {};
+      if (sc === 515 || sc === R.restartRequired) {
+        wa.status = 'restarting_515';
+        try { await auth.saveCreds(); } catch { /* ignore */ }
+        try { sock.end(undefined); } catch { /* ignore */ }
+        connecting = false;
+        setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect after 515 failed', e.message)); }, 800);
+        return;
+      }
+      if (sc === 401 || sc === R.loggedOut) {
         wa.status = 'logged_out';
-        console.error('[wa] logged out — the phone removed this device; clearing the session and restarting to pair again');
+        console.error('[wa] logged out (401). Keeping the saved state, not reconnecting.');
         stopped = true;
-        try { fs.rmSync(path.join(DATA_DIR, 'state.bin'), { force: true }); } catch { /* ignore */ }
-        setTimeout(() => process.exit(0), 1500);
+        connecting = false;
         return;
       }
       wa.status = 'reconnecting';
       wa.reconnects += 1;
       const backoff = Math.min(60000, 2000 * Math.pow(1.6, Math.min(wa.reconnects, 8)));
       console.log('[wa] connection closed, retrying in', Math.round(backoff / 1000), 's');
+      connecting = false;
       setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect failed', e.message)); }, backoff);
     }
   });
 
+  sock.ev.on('error', (e) => {
+    console.error('[wa] socket error:', e && e.message ? e.message : e);
+    note('socket_error', { message: String((e && e.message) || e) });
+  });
+
   sock.ev.on('messages.upsert', ({ messages, type }) => handleMessages(messages, type));
+
+  connecting = false;
 
   // pairing code instead of QR, when a phone number is configured
   if (PAIR_PHONE && !auth.isRegistered()) {
@@ -358,7 +392,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
-        keywords: KEYWORDS, gate: GATE, dropped,
+        keywords: KEYWORDS, gate: GATE, dropped, events: recentEvents,
         inbox_cursor: nextId - 1,
         pending: inbox.length,
         uptime_s: Math.round((Date.now() - START) / 1000),
@@ -444,7 +478,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
-        keywords: KEYWORDS, gate: GATE, dropped,
+        keywords: KEYWORDS, gate: GATE, dropped, events: recentEvents,
         allowed: ALLOWED,
       });
     }
