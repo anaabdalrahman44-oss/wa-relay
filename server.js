@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { useEncryptedAuthState } = require('./state');
-const { kvEnabled, kvGet, kvSet, fileStore, kvStore } = require('./store');
+const { kvEnabled, kvGet, kvSet, fileStore, kvStore, ghEnabled, githubStore } = require('./store');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 function pickDataDir() {
@@ -24,8 +24,10 @@ function pickDataDir() {
 const DATA_DIR = pickDataDir();
 const TOKEN = process.env.TOKEN || '';
 const SESSION_KEY = process.env.SESSION_KEY || '';
-const ALLOWED = (process.env.ALLOWED || '')
+let ALLOWED = (process.env.ALLOWED || '')
   .split(',').map((s) => s.replace(/[^0-9]/g, '')).filter(Boolean);
+let KEYWORDS = (process.env.KEYWORDS || '')
+  .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 const PAIR_PHONE = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
 const DRY_RUN = process.env.DRY_RUN === '1';
 let TYPING_MIN_MS = parseInt(process.env.TYPING_MIN_MS || '2000', 10);
@@ -70,6 +72,12 @@ async function loadInbox() {
     try { const o = JSON.parse(line); inbox.push(o); nextId = Math.max(nextId, o.id + 1); } catch { /* skip bad line */ }
   }
   if (inbox.length > 2000) inbox.splice(0, inbox.length - 2000);
+}
+
+function isUrgent(text) {
+  if (!KEYWORDS.length) return false;
+  const t = String(text || '').toLowerCase();
+  return KEYWORDS.some((k) => k && t.includes(k));
 }
 
 function pushInbox(rec) {
@@ -147,6 +155,7 @@ function handleMessages(messages, type) {
 
       const body = extractBody(m.message);
       pushInbox({
+        urgent: isUrgent(body.text),
         from: (key.senderPn || key.remoteJid || '').split('@')[0],
         ts: new Date(Number(m.messageTimestamp || Date.now() / 1000) * 1000).toISOString(),
         kind: body.kind,
@@ -163,7 +172,11 @@ async function connect() {
   if (stopped) return;
   const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
   const pino = require('pino');
-  const auth = await useEncryptedAuthState(DATA_DIR, SESSION_KEY, kvEnabled() ? kvStore('state') : undefined);
+  const auth = await useEncryptedAuthState(
+    DATA_DIR,
+    SESSION_KEY,
+    ghEnabled() ? githubStore() : (kvEnabled() ? kvStore('state') : undefined),
+  );
   currentAuth = auth;
   stateWarning = auth.warning || stateWarning;
 
@@ -318,6 +331,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
+        keywords: KEYWORDS,
         inbox_cursor: nextId - 1,
         pending: inbox.length,
         uptime_s: Math.round((Date.now() - START) / 1000),
@@ -327,7 +341,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/inbox') {
       const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
       const limit = Math.min(50, parseInt(url.searchParams.get('limit') || '20', 10) || 20);
-      const waitS = Math.min(30, Math.max(0, parseInt(url.searchParams.get('wait') || '0', 10) || 0));
+      const waitS = Math.min(55, Math.max(0, parseInt(url.searchParams.get('wait') || '0', 10) || 0));
       const collect = () => {
         const items = inbox.filter((m) => m.id > since).slice(-limit);
         return { cursor: nextId - 1, count: items.length, messages: items };
@@ -388,7 +402,20 @@ const server = http.createServer(async (req, res) => {
       if (body.typing_min_ms != null) TYPING_MIN_MS = Math.max(0, parseInt(body.typing_min_ms, 10) || 0);
       if (body.typing_max_ms != null) TYPING_MAX_MS = Math.max(TYPING_MIN_MS, parseInt(body.typing_max_ms, 10) || 0);
       if (body.typing_ms_per_char != null) TYPING_MS_PER_CHAR = Math.max(0, parseInt(body.typing_ms_per_char, 10) || 0);
-      return json(res, 200, { ok: true, typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR } });
+      if (body.keywords != null) {
+        const list = Array.isArray(body.keywords) ? body.keywords : String(body.keywords).split(',');
+        KEYWORDS = list.map((k) => String(k).trim().toLowerCase()).filter(Boolean);
+      }
+      if (body.allowed != null) {
+        const list = Array.isArray(body.allowed) ? body.allowed : String(body.allowed).split(',');
+        ALLOWED = list.map((n) => String(n).replace(/[^0-9]/g, '')).filter(Boolean);
+      }
+      return json(res, 200, {
+        ok: true,
+        typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
+        keywords: KEYWORDS,
+        allowed: ALLOWED,
+      });
     }
 
     if (p === '/_test/upsert' && DRY_RUN) {
