@@ -210,6 +210,52 @@ function handleMessages(messages, type) {
   }
 }
 
+function buildConnectionHandler(ctx) {
+  return async (u) => {
+    const { connection, lastDisconnect, qr } = u || {};
+    const sc = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+      ? lastDisconnect.error.output.statusCode : null;
+    const msg = lastDisconnect && lastDisconnect.error ? lastDisconnect.error.message : null;
+    ctx.note('connection.update', { connection: connection || null, code: sc, reason: msg || null });
+    if (sc || msg) ctx.log('[wa] disconnect code=' + sc + ' reason=' + msg);
+    if (qr) {
+      ctx.setLastQr(qr);
+      ctx.setPair({ ...ctx.getPair(), method: 'qr', qrAt: new Date().toISOString() });
+      ctx.setStatus('pairing_qr');
+    }
+    if (connection === 'connecting') ctx.setStatus(ctx.isRegistered() ? 'connecting' : 'pairing');
+    if (connection === 'open') {
+      ctx.setStatus('connected');
+      ctx.setConnectedAt(new Date().toISOString());
+      ctx.setMe(ctx.currentUser());
+      ctx.setPair({ code: null, requestedAt: null, method: null, qrAt: null });
+      ctx.log('[wa] connected as ' + ctx.currentUser());
+    }
+    if (connection === 'close') {
+      ctx.setError({ code: sc, at: new Date().toISOString(), reason: msg });
+      const R = ctx.DisconnectReason || {};
+      if (sc === 515 || sc === R.restartRequired) {
+        ctx.setStatus('restarting_515');
+        try { await ctx.saveCreds(); } catch (e) { ctx.log('[wa] saveCreds on 515 failed: ' + e.message); }
+        try { ctx.endSocket(); } catch (e) { ctx.log('[wa] endSocket on 515 failed: ' + e.message); }
+        ctx.reconnect(800);
+        return;
+      }
+      if (sc === 401 || sc === R.loggedOut) {
+        ctx.setStatus('logged_out');
+        ctx.log('[wa] logged out (401). Keeping the saved state, not reconnecting.');
+        ctx.stop();
+        return;
+      }
+      ctx.setStatus('reconnecting');
+      ctx.incReconnects();
+      const backoff = Math.min(60000, 2000 * Math.pow(1.6, Math.min(ctx.reconnectCount(), 8)));
+      ctx.log('[wa] connection closed, retrying in ' + Math.round(backoff / 1000) + ' s');
+      ctx.reconnect(backoff);
+    }
+  };
+}
+
 async function connect() {
   if (stopped || connecting) return;
   connecting = true;
@@ -240,52 +286,27 @@ async function connect() {
 
   sock.ev.on('creds.update', () => { Promise.resolve(auth.saveCreds()).catch(() => {}); });
 
-  sock.ev.on('connection.update', async (u) => {
-    const { connection, lastDisconnect, qr } = u;
-    const sc = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
-      ? lastDisconnect.error.output.statusCode : null;
-    const msg = lastDisconnect && lastDisconnect.error ? lastDisconnect.error.message : null;
-    note('connection.update', { connection: connection || null, code: sc, reason: msg || null });
-    if (sc || msg) console.log('[wa] disconnect code=' + sc + ' reason=' + msg);
-    if (qr) {
-      lastQr = qr;
-      pairState = { ...pairState, method: 'qr', qrAt: new Date().toISOString() };
-      wa.status = 'pairing_qr';
-    }
-    if (connection === 'connecting') wa.status = auth.isRegistered() ? 'connecting' : 'pairing';
-    if (connection === 'open') {
-      wa.status = 'connected';
-      wa.lastConnectedAt = new Date().toISOString();
-      wa.me = sock.user ? sock.user.id : null;
-      pairState = { code: null, requestedAt: null, method: null, qrAt: null };
-      console.log('[wa] connected as', wa.me);
-    }
-    if (connection === 'close') {
-      wa.lastError = { code: sc, at: new Date().toISOString(), reason: msg };
-      const R = DisconnectReason || {};
-      if (sc === 515 || sc === R.restartRequired) {
-        wa.status = 'restarting_515';
-        try { await auth.saveCreds(); } catch { /* ignore */ }
-        try { sock.end(undefined); } catch { /* ignore */ }
-        connecting = false;
-        setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect after 515 failed', e.message)); }, 800);
-        return;
-      }
-      if (sc === 401 || sc === R.loggedOut) {
-        wa.status = 'logged_out';
-        console.error('[wa] logged out (401). Keeping the saved state, not reconnecting.');
-        stopped = true;
-        connecting = false;
-        return;
-      }
-      wa.status = 'reconnecting';
-      wa.reconnects += 1;
-      const backoff = Math.min(60000, 2000 * Math.pow(1.6, Math.min(wa.reconnects, 8)));
-      console.log('[wa] connection closed, retrying in', Math.round(backoff / 1000), 's');
-      connecting = false;
-      setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect failed', e.message)); }, backoff);
-    }
-  });
+  const handlerCtx = {
+    note,
+    log: (...a) => console.log(...a),
+    setLastQr: (q) => { lastQr = q; },
+    getPair: () => pairState,
+    setPair: (p) => { pairState = p; },
+    setStatus: (st) => { wa.status = st; },
+    setConnectedAt: (t) => { wa.lastConnectedAt = t; },
+    setMe: (id) => { wa.me = id; },
+    setError: (e) => { wa.lastError = e; },
+    incReconnects: () => { wa.reconnects += 1; },
+    reconnectCount: () => wa.reconnects,
+    currentUser: () => (sock && sock.user ? sock.user.id : null),
+    isRegistered: () => auth.isRegistered(),
+    saveCreds: () => auth.saveCreds(),
+    endSocket: () => sock.end(undefined),
+    reconnect: (ms) => { connecting = false; setTimeout(() => { connect().catch((e) => console.error('[wa] reconnect failed', e.message)); }, ms); },
+    stop: () => { stopped = true; connecting = false; },
+    DisconnectReason,
+  };
+  sock.ev.on('connection.update', buildConnectionHandler(handlerCtx));
 
   sock.ev.on('error', (e) => {
     console.error('[wa] socket error:', e && e.message ? e.message : e);
@@ -505,9 +526,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-loadInbox().then(() => {
-  server.listen(PORT, '0.0.0.0', () => console.log('[http] listening on', PORT));
-});
+if (require.main === module) {
+  loadInbox().then(() => {
+    server.listen(PORT, '0.0.0.0', () => console.log('[http] listening on', PORT));
+  });
+}
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
@@ -518,9 +541,13 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-if (!DRY_RUN) {
-  connect().catch((e) => { console.error('[wa] initial connect failed:', e.message); wa.status = 'error'; });
-} else {
-  wa.status = 'dry_run';
-  console.log('[app] DRY_RUN: no WhatsApp connection');
+if (require.main === module) {
+  if (!DRY_RUN) {
+    connect().catch((e) => { console.error('[wa] initial connect failed:', e.message); wa.status = 'error'; });
+  } else {
+    wa.status = 'dry_run';
+    console.log('[app] DRY_RUN: no WhatsApp connection');
+  }
 }
+
+module.exports = { buildConnectionHandler };
