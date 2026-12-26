@@ -507,6 +507,34 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, out);
     }
 
+    if (p === '/evo-hook' && req.method === 'POST') {
+      const raw = await readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
+      const ev = String(body.event || '');
+      if (!/messages\.upsert/i.test(ev)) return json(res, 200, { ok: true, ignored: ev || 'no-event' });
+      const d = body.data || {};
+      const key = d.key || {};
+      if (key.fromMe) return json(res, 200, { ok: true, ignored: 'fromMe' });
+      const jid = String(key.remoteJid || '');
+      if (!jid.endsWith('@s.whatsapp.net')) return json(res, 200, { ok: true, ignored: 'not-a-direct-chat' });
+      const from = jid.split('@')[0].split(':')[0];
+      if (ALLOWED.length && ALLOWED.indexOf(from) === -1) {
+        dropped += 1;
+        return json(res, 200, { ok: true, dropped: 'not-allowed', from });
+      }
+      const m = d.message || {};
+      const text = m.conversation || (m.extendedTextMessage && m.extendedTextMessage.text) || '';
+      if (!text) return json(res, 200, { ok: true, ignored: 'no-text' });
+      if (!gateMatch(text)) {
+        dropped += 1;
+        return json(res, 200, { ok: true, dropped: 'no-gate' });
+      }
+      const ts = d.messageTimestamp ? new Date(Number(d.messageTimestamp) * 1000).toISOString() : new Date().toISOString();
+      const rec = pushInbox({ from, ts, kind: 'text', text, wa_id: key.id || ('evo-' + nextId), source: 'evolution' });
+      return json(res, 200, { ok: true, id: rec.id, from, text });
+    }
+
     if (p === '/qr.png' || p === '/qr') {
       if (!lastQr) return json(res, 404, { error: 'no qr yet', wa: wa.status });
       const QRCode = require('qrcode');
