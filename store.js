@@ -54,4 +54,66 @@ function kvStore(key) {
   };
 }
 
-module.exports = { kvEnabled, kvGet, kvSet, fileStore, kvStore };
+// GitHub contents API as a durable store. Writes are throttled: the session
+// changes constantly, and a commit per change would be thousands a day.
+function ghStore(repo, token, filePath, minIntervalMs) {
+  let sha = null;
+  let lastWrite = 0;
+  let pending = null;
+  const headers = {
+    authorization: 'Bearer ' + token,
+    accept: 'application/vnd.github+json',
+    'user-agent': 'wa-relay',
+    'content-type': 'application/json',
+  };
+  const url = 'https://api.github.com/repos/' + repo + '/contents/' + filePath;
+
+  async function put(buf) {
+    const body = { message: 'session ' + new Date().toISOString(), content: buf.toString('base64') };
+    if (sha) body.sha = sha;
+    const r = await fetch(url, { method: 'PUT', headers, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error('gh put ' + r.status + ' ' + (await r.text()).slice(0, 120));
+    const j = await r.json();
+    if (j && j.content && j.content.sha) sha = j.content.sha;
+    lastWrite = Date.now();
+  }
+
+  return {
+    async read() {
+      const r = await fetch(url, { headers });
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error('gh get ' + r.status);
+      const j = await r.json();
+      sha = j.sha || null;
+      return Buffer.from(String(j.content || '').replace(/\n/g, ''), 'base64');
+    },
+    async write(buf) {
+      const wait = minIntervalMs - (Date.now() - lastWrite);
+      if (wait <= 0) { await put(buf); return; }
+      pending = buf;
+      if (pending && !pending.timer) {
+        pending.timer = true;
+        setTimeout(() => {
+          const b = pending; pending = null;
+          if (b) put(b).catch((e) => console.error('[store] deferred gh write failed:', e.message));
+        }, wait).unref?.();
+      }
+    },
+    async flushNow(buf) { await put(buf); },
+  };
+}
+
+function ghEnabled() {
+  return Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPO);
+}
+
+function githubStore() {
+  return ghStore(
+    process.env.GITHUB_REPO,
+    process.env.GITHUB_TOKEN,
+    process.env.GITHUB_PATH || 'state.bin',
+    parseInt(process.env.GITHUB_WRITE_MS || '60000', 10),
+  );
+}
+
+module.exports = { kvEnabled, kvGet, kvSet, fileStore, kvStore, ghEnabled, githubStore };
