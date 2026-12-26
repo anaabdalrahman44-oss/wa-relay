@@ -237,8 +237,8 @@ function buildConnectionHandler(ctx) {
       if (sc === 515 || sc === R.restartRequired) {
         ctx.setStatus('restarting_515');
         try { await ctx.saveCreds(); } catch (e) { ctx.log('[wa] saveCreds on 515 failed: ' + e.message); }
-        try { ctx.endSocket(); } catch (e) { ctx.log('[wa] endSocket on 515 failed: ' + e.message); }
-        ctx.reconnect(800);
+        try { await ctx.endSocket(); } catch (e) { ctx.log('[wa] endSocket on 515 failed: ' + e.message); }
+        ctx.reconnect(2500);
         return;
       }
       if (sc === 401 || sc === R.loggedOut) {
@@ -317,16 +317,12 @@ async function connect() {
 
   connecting = false;
 
-  // pairing code instead of QR, when a phone number is configured
+  // Pairing codes are minted only on request (POST /pair). Requesting one
+  // automatically here fired a second registration right after a 515 reconnect,
+  // and WhatsApp then killed the fresh session with 401 conflict seconds later.
   if (PAIR_PHONE && !auth.isRegistered()) {
-    try {
-      const code = await sock.requestPairingCode(PAIR_PHONE);
-      pairState = { code, requestedAt: new Date().toISOString(), method: 'code', qrAt: null };
-      wa.status = 'pairing_code';
-      console.log('[wa] pairing code requested (shown to the user, expires in a few minutes)');
-    } catch (e) {
-      console.error('[wa] could not request pairing code:', e.message);
-    }
+    wa.status = 'pairing_qr';
+    console.log('[wa] waiting for a pairing code or QR scan (nothing requested automatically)');
   }
 }
 
@@ -344,11 +340,16 @@ function serialize(fn) {
   return next;
 }
 
-async function sendText(text) {
+async function sendText(text, to) {
+  if (!ALLOWED.length) throw Object.assign(new Error('no allowed number'), { code: 503 });
+  let target = to ? String(to).replace(/[^0-9]/g, '') : ALLOWED[0];
+  if (target && ALLOWED.indexOf(target) === -1) {
+    throw Object.assign(new Error('target not in ALLOWED'), { code: 403 });
+  }
+  if (!target) target = ALLOWED[0];
   if (DRY_RUN) return 'dry-' + crypto.randomBytes(4).toString('hex');
   if (!sock || wa.status !== 'connected') throw Object.assign(new Error('not connected'), { code: 503 });
-  if (!ALLOWED.length) throw Object.assign(new Error('no allowed number'), { code: 503 });
-  const jid = ALLOWED[0] + '@s.whatsapp.net';
+  const jid = target + '@s.whatsapp.net';
   return serialize(async () => {
     const wait = typingDelay(text);
     try { await sock.sendPresenceUpdate('composing', jid); } catch { /* presence is best effort */ }
@@ -521,9 +522,12 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/send') {
       let text = null;
+      let to = null;
       if (req.method === 'POST') {
         const raw = await readBody(req);
-        if (raw) { try { text = JSON.parse(raw).text; } catch { text = raw; } }
+        if (raw) {
+          try { const b = JSON.parse(raw); text = b.text; to = b.to || null; } catch { text = raw; }
+        }
       }
       if (text == null) {
         const b64 = url.searchParams.get('b64');
@@ -534,9 +538,10 @@ const server = http.createServer(async (req, res) => {
           text = url.searchParams.get('text');
         }
       }
+      if (!to) to = url.searchParams.get('to');
       if (!text || !String(text).trim()) return json(res, 400, { error: 'no text' });
-      const id = await sendText(String(text));
-      return json(res, 200, { ok: true, id, sent_at: new Date().toISOString() });
+      const id = await sendText(String(text), to);
+      return json(res, 200, { ok: true, id, to: to ? String(to).replace(/[^0-9]/g, '') : (ALLOWED[0] || null), sent_at: new Date().toISOString() });
     }
 
     if (p === '/config' && req.method === 'POST') {
