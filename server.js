@@ -259,6 +259,10 @@ function buildConnectionHandler(ctx) {
 async function connect() {
   if (stopped || connecting) return;
   connecting = true;
+  if (sock) {
+    try { await sock.end(undefined); } catch { /* already gone */ }
+    sock = null;
+  }
   const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
   const pino = require('pino');
   const auth = await useEncryptedAuthState(
@@ -343,7 +347,8 @@ function serialize(fn) {
 async function sendText(text, to) {
   if (!ALLOWED.length) throw Object.assign(new Error('no allowed number'), { code: 503 });
   let target = to ? String(to).replace(/[^0-9]/g, '') : ALLOWED[0];
-  if (target && ALLOWED.indexOf(target) === -1) {
+  const self = sock && sock.user && sock.user.id ? String(sock.user.id).split(':')[0].split('@')[0] : null;
+  if (target && ALLOWED.indexOf(target) === -1 && target !== self) {
     throw Object.assign(new Error('target not in ALLOWED'), { code: 403 });
   }
   if (!target) target = ALLOWED[0];
@@ -540,6 +545,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!to) to = url.searchParams.get('to');
       if (!text || !String(text).trim()) return json(res, 400, { error: 'no text' });
+      if (!to) return json(res, 400, { error: 'to is required', allowed: ALLOWED });
       const id = await sendText(String(text), to);
       return json(res, 200, { ok: true, id, to: to ? String(to).replace(/[^0-9]/g, '') : (ALLOWED[0] || null), sent_at: new Date().toISOString() });
     }
