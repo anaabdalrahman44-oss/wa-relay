@@ -28,6 +28,32 @@ let ALLOWED = (process.env.ALLOWED || '')
   .split(',').map((s) => s.replace(/[^0-9]/g, '')).filter(Boolean);
 let KEYWORDS = (process.env.KEYWORDS || '')
   .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+// Hard gate: when non-empty, a message that does not mention one of these is
+// dropped entirely, not queued. Set through POST /config {"gate":[...]}.
+let GATE = (process.env.GATE || 'لوسيفر,لوسفير,لوسفر,lucifer')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+let dropped = 0;
+
+function normAr(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627')
+    .replace(/[\u0649\u064A]/g, '\u064A')
+    .replace(/\u0629/g, '\u0647')
+    .replace(/[\u0624\u0626]/g, '\u0621');
+}
+
+function gateMatch(text) {
+  if (!GATE.length) return true;
+  const t = normAr(text);
+  const compact = t.replace(/\s+/g, '');
+  return GATE.some((k) => {
+    const kn = normAr(k);
+    const kc = kn.replace(/\s+/g, '');
+    return (kn && t.includes(kn)) || (kc && compact.includes(kc));
+  });
+}
 const PAIR_PHONE = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
 const DRY_RUN = process.env.DRY_RUN === '1';
 let TYPING_MIN_MS = parseInt(process.env.TYPING_MIN_MS || '2000', 10);
@@ -154,6 +180,7 @@ function handleMessages(messages, type) {
       if (!allowed) continue;
 
       const body = extractBody(m.message);
+      if (!gateMatch(body.text)) { dropped += 1; continue; }
       pushInbox({
         urgent: isUrgent(body.text),
         from: (key.senderPn || key.remoteJid || '').split('@')[0],
@@ -331,7 +358,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
-        keywords: KEYWORDS,
+        keywords: KEYWORDS, gate: GATE, dropped,
         inbox_cursor: nextId - 1,
         pending: inbox.length,
         uptime_s: Math.round((Date.now() - START) / 1000),
@@ -402,6 +429,10 @@ const server = http.createServer(async (req, res) => {
       if (body.typing_min_ms != null) TYPING_MIN_MS = Math.max(0, parseInt(body.typing_min_ms, 10) || 0);
       if (body.typing_max_ms != null) TYPING_MAX_MS = Math.max(TYPING_MIN_MS, parseInt(body.typing_max_ms, 10) || 0);
       if (body.typing_ms_per_char != null) TYPING_MS_PER_CHAR = Math.max(0, parseInt(body.typing_ms_per_char, 10) || 0);
+      if (body.gate != null) {
+        const list = Array.isArray(body.gate) ? body.gate : String(body.gate).split(',');
+        GATE = list.map((k) => String(k).trim()).filter(Boolean);
+      }
       if (body.keywords != null) {
         const list = Array.isArray(body.keywords) ? body.keywords : String(body.keywords).split(',');
         KEYWORDS = list.map((k) => String(k).trim().toLowerCase()).filter(Boolean);
@@ -413,7 +444,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
-        keywords: KEYWORDS,
+        keywords: KEYWORDS, gate: GATE, dropped,
         allowed: ALLOWED,
       });
     }
