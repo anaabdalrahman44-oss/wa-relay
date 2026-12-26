@@ -3,24 +3,39 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { useEncryptedAuthState } = require('./state');
 const { kvEnabled, kvGet, kvSet, fileStore, kvStore } = require('./store');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const DATA_DIR = process.env.DATA_DIR || '/data';
+function pickDataDir() {
+  const fallback = path.join(os.tmpdir(), 'wa-data');
+  const wanted = process.env.DATA_DIR || fallback;
+  try {
+    fs.mkdirSync(wanted, { recursive: true });
+    fs.accessSync(wanted, fs.constants.W_OK);
+    return wanted;
+  } catch (e) {
+    try { fs.mkdirSync(fallback, { recursive: true }); } catch { /* nothing left to try */ }
+    console.warn('[app] DATA_DIR ' + wanted + ' is not writable (' + (e.code || e.message) + '), using ' + fallback);
+    return fallback;
+  }
+}
+const DATA_DIR = pickDataDir();
 const TOKEN = process.env.TOKEN || '';
 const SESSION_KEY = process.env.SESSION_KEY || '';
 const ALLOWED = (process.env.ALLOWED || '')
   .split(',').map((s) => s.replace(/[^0-9]/g, '')).filter(Boolean);
 const PAIR_PHONE = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
 const DRY_RUN = process.env.DRY_RUN === '1';
+let TYPING_MIN_MS = parseInt(process.env.TYPING_MIN_MS || '2000', 10);
+let TYPING_MAX_MS = parseInt(process.env.TYPING_MAX_MS || '6000', 10);
+let TYPING_MS_PER_CHAR = parseInt(process.env.TYPING_MS_PER_CHAR || '45', 10);
 const LOG_LEVEL = process.env.LOG_LEVEL || 'warn';
 const START = Date.now();
 
 if (!DRY_RUN && !TOKEN) { console.error('FATAL: TOKEN is not set'); process.exit(1); }
 if (!DRY_RUN && ALLOWED.length === 0) { console.error('FATAL: ALLOWED is not set'); process.exit(1); }
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
 // ---------- inbox (append-only, survives restarts) ----------
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.jsonl');
 const inbox = [];
@@ -220,13 +235,37 @@ async function connect() {
   }
 }
 
+function typingDelay(text) {
+  const len = String(text || '').length;
+  const scaled = TYPING_MIN_MS + len * TYPING_MS_PER_CHAR;
+  return Math.max(TYPING_MIN_MS, Math.min(TYPING_MAX_MS, scaled));
+}
+
+// One reply at a time, so a burst does not arrive as a wall of messages.
+let sendChain = Promise.resolve();
+function serialize(fn) {
+  const next = sendChain.then(fn, fn);
+  sendChain = next.then(() => {}, () => {});
+  return next;
+}
+
 async function sendText(text) {
   if (DRY_RUN) return 'dry-' + crypto.randomBytes(4).toString('hex');
   if (!sock || wa.status !== 'connected') throw Object.assign(new Error('not connected'), { code: 503 });
   if (!ALLOWED.length) throw Object.assign(new Error('no allowed number'), { code: 503 });
   const jid = ALLOWED[0] + '@s.whatsapp.net';
-  const res = await sock.sendMessage(jid, { text });
-  return res && res.key ? res.key.id : null;
+  return serialize(async () => {
+    const wait = typingDelay(text);
+    try { await sock.sendPresenceUpdate('composing', jid); } catch { /* presence is best effort */ }
+    await new Promise((r) => setTimeout(r, wait));
+    let res = null;
+    try {
+      res = await sock.sendMessage(jid, { text });
+    } finally {
+      try { await sock.sendPresenceUpdate('paused', jid); } catch { /* ignore */ }
+    }
+    return res && res.key ? res.key.id : null;
+  });
 }
 
 // ---------- http ----------
@@ -278,6 +317,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/status') {
       return json(res, 200, {
         wa, pair: pairState, allowed: ALLOWED, state_warning: stateWarning,
+        typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR },
         inbox_cursor: nextId - 1,
         pending: inbox.length,
         uptime_s: Math.round((Date.now() - START) / 1000),
@@ -339,6 +379,16 @@ const server = http.createServer(async (req, res) => {
       if (!text || !String(text).trim()) return json(res, 400, { error: 'no text' });
       const id = await sendText(String(text));
       return json(res, 200, { ok: true, id, sent_at: new Date().toISOString() });
+    }
+
+    if (p === '/config' && req.method === 'POST') {
+      const raw = await readBody(req);
+      let body = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { return json(res, 400, { error: 'bad json' }); }
+      if (body.typing_min_ms != null) TYPING_MIN_MS = Math.max(0, parseInt(body.typing_min_ms, 10) || 0);
+      if (body.typing_max_ms != null) TYPING_MAX_MS = Math.max(TYPING_MIN_MS, parseInt(body.typing_max_ms, 10) || 0);
+      if (body.typing_ms_per_char != null) TYPING_MS_PER_CHAR = Math.max(0, parseInt(body.typing_ms_per_char, 10) || 0);
+      return json(res, 200, { ok: true, typing: { min_ms: TYPING_MIN_MS, max_ms: TYPING_MAX_MS, ms_per_char: TYPING_MS_PER_CHAR } });
     }
 
     if (p === '/_test/upsert' && DRY_RUN) {
